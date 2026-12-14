@@ -1,0 +1,269 @@
+name: Polymarket 自动模拟交易
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '17 * * * *'
+  push:
+    branches: [main]
+    paths: ['.github/workflows/paper-trader.yml']
+
+permissions:
+  actions: read
+  contents: read
+
+concurrency:
+  group: polymarket-paper-only
+  cancel-in-progress: false
+
+jobs:
+  paper:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 6
+    steps:
+      - name: 恢复上一次模拟账本
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p paper
+          listing=$(gh api --method GET "repos/$GITHUB_REPOSITORY/actions/artifacts" \
+            -f name=polymarket-paper-state-v1 -F per_page=100)
+          run_id=$(jq -r --argjson repo "$GITHUB_REPOSITORY_ID" --arg branch "$GITHUB_REF_NAME" '
+            [.artifacts[] | select(.expired == false and .workflow_run.repository_id == $repo
+              and .workflow_run.head_repository_id == $repo and .workflow_run.head_branch == $branch)]
+            | max_by(.id) | .workflow_run.id // empty' <<< "$listing")
+          if [[ -n "$run_id" ]]; then
+            gh run download "$run_id" --repo "$GITHUB_REPOSITORY" --name polymarket-paper-state-v1 --dir paper
+            test -s paper/state.json
+          else
+            previous=$(gh run list --repo "$GITHUB_REPOSITORY" --workflow paper-trader.yml \
+              --branch "$GITHUB_REF_NAME" --status success --limit 1 --json databaseId --jq 'length')
+            if [[ "$previous" != 0 ]]; then
+              echo "A previous successful run exists but its ledger is missing. Refusing to reset." >&2
+              exit 1
+            fi
+          fi
+      - name: 运行模拟器
+        shell: bash
+        run: |
+          set -euo pipefail
+          cat > /tmp/paper-trader.py <<'PYTHON'
+          import copy
+          import json
+          import os
+          import sys
+          from datetime import datetime, timedelta, timezone
+          from html import escape
+          from pathlib import Path
+          from urllib.parse import quote, urlencode
+          from urllib.request import Request, urlopen
+          
+          BASE = "https://gamma-api.polymarket.com/markets"
+          STATE = Path("paper/state.json")
+          INITIAL = 100.0
+          SHARES = 5
+          SPREAD_HALF = .01
+          FEE = .01
+          CAP = 3
+          POS_MOVE = .03
+          EXIT_MOVE = .04
+          
+          
+          def utc(raw):
+              value = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+              if value.tzinfo is None:
+                  raise ValueError("missing time zone")
+              return value
+          
+          
+          def array(value):
+              return json.loads(value) if isinstance(value, str) else value
+          
+          
+          def market(row, now):
+              try:
+                  if (row["active"] is not True or row["closed"] is not False
+                          or row.get("acceptingOrders") is not True):
+                      return None
+                  end = utc(row["endDate"])
+                  outcomes = [value.strip().lower() for value in array(row["outcomes"])]
+                  if sorted(outcomes) != ["no", "yes"] or end <= now:
+                      return None
+                  price = float(array(row["outcomePrices"])[outcomes.index("yes")])
+                  if not .05 <= price <= .95:
+                      return None
+                  market_id = str(row["id"])
+                  if not (market_id.isascii() and market_id.isdigit()):
+                      return None
+                  title = " ".join(str(row.get("question", market_id)).split())[:150]
+                  return market_id, {"p": price, "end": end, "title": title}
+              except (ValueError, TypeError, KeyError, IndexError, AttributeError):
+                  return None
+          
+          
+          def fresh():
+              return {"version": 1, "cash": INITIAL, "realized": 0.0,
+                      "closed": 0, "wins": 0, "runs": 0, "prev": {},
+                      "positions": {}, "last_at": None, "recent": []}
+          
+          
+          def step(old, quotes, now):
+              data = copy.deepcopy(old)
+              exited = set()
+              deals = []
+              if old["last_at"] and now <= utc(old["last_at"]):
+                  raise ValueError("non-increasing run time")
+              compare = old["last_at"] and now - utc(old["last_at"]) <= timedelta(hours=3)
+              for k, pos in list(data["positions"].items()):
+                  if k not in quotes:
+                      continue
+                  q = quotes[k]
+                  bid = q["p"] - SPREAD_HALF
+                  if (abs(q["p"] - pos["reference"]) + 1e-9 < EXIT_MOVE
+                          and now - utc(pos["at"]) < timedelta(hours=6)
+                          and q["end"] - now > timedelta(hours=24)):
+                      continue
+                  proceeds = round(SHARES * bid * (1 - FEE), 6)
+                  pnl = round(proceeds - pos["cost"], 6)
+                  data["cash"] = round(data["cash"] + proceeds, 6)
+                  data["realized"] = round(data["realized"] + pnl, 6)
+                  data["closed"] += 1
+                  data["wins"] += int(pnl > 0)
+                  del data["positions"][k]
+                  exited.add(k)
+                  deals.append({"side": "卖出", "title": pos["title"], "p": round(bid, 4), "pnl": pnl})
+              if compare:
+                  candidates = [(q["p"] - old["prev"][k], k) for k, q in quotes.items()
+                                if k in old["prev"]]
+                  for change, k in sorted(candidates, reverse=True):
+                      if len(data["positions"]) >= CAP:
+                          break
+                      q = quotes[k]
+                      if (change + 1e-9 < POS_MOVE or k in data["positions"] or k in exited
+                              or q["end"] - now < timedelta(hours=48)):
+                          continue
+                      ask = q["p"] + SPREAD_HALF
+                      cost = round(SHARES * ask * (1 + FEE), 6)
+                      if cost > data["cash"]:
+                          continue
+                      data["cash"] = round(data["cash"] - cost, 6)
+                      data["positions"][k] = {"reference": q["p"], "at": now.isoformat(),
+                                              "cost": cost, "title": q["title"]}
+                      deals.append({"side": "买入", "title": q["title"], "p": round(ask, 4)})
+              data["prev"] = {k: q["p"] for k, q in quotes.items()}
+              data["runs"] += 1
+              data["last_at"] = now.isoformat()
+              data["recent"] = (old["recent"] + [dict(d, at=now.isoformat()) for d in deals])[-100:]
+              return data, deals
+          
+          
+          def summary(data, deals, quotes, now):
+              missing = set(data["positions"]) - set(quotes)
+              lines = [
+                  "# Polymarket 自动模拟交易",
+                  "",
+                  f"- UTC 采样：{now:%Y-%m-%d %H:%M}；合格市场：{len(quotes)}；累计运行：{data['runs']}",
+                  f"- 虚拟现金：${data['cash']:.2f}；已实现模拟盈亏：${data['realized']:+.2f}",
+                  f"- 持仓：{len(data['positions'])}；已平仓：{data['closed']}；盈利平仓：{data['wins']}",
+                  "- 价格来自公开行情快照，不是实际成交价。假设买卖各偏离行情 0.01，每边收取成交金额 1% 的示例费用。",
+                  "- 不连钱包，不下单，也不代表策略能在真钱市场盈利。",
+              ]
+              if missing:
+                  lines.append(f"- {len(missing)} 个持仓暂无可用报价，暂未平仓或计入已实现盈亏。")
+              if not deals:
+                  lines.append("- 本轮未模拟成交。" + ("第一轮只建立价格基准。" if data["runs"] == 1 else ""))
+              for d in deals:
+                  safe = escape(d["title"]).replace("[", "&#91;").replace("]", "&#93;").replace("!", "&#33;").replace("`", "&#96;").replace("@", "&#64;")
+                  pnl = f"；模拟盈亏 ${d['pnl']:+.2f}" if "pnl" in d else ""
+                  lines.append(f"- {d['side']} {SHARES} 份 YES @ {d['p']:.4f}：{safe}{pnl}")
+              return "\n".join(lines) + "\n"
+          
+          
+          def fetch(url):
+              req = Request(url, headers={"Accept": "application/json", "User-Agent": "public-paper-monitor/1.0"})
+              with urlopen(req, timeout=20) as response:
+                  return json.load(response)
+          
+          
+          def load_state():
+              if not STATE.exists():
+                  return fresh()
+              data = json.loads(STATE.read_text())
+              if not isinstance(data, dict) or data.get("version") != 1 or set(data) != set(fresh()):
+                  raise ValueError("invalid simulation state; not resetting")
+              return data
+          
+          
+          def run():
+              old = load_state()
+              now = datetime.now(timezone.utc)
+              params = urlencode({"active": "true", "closed": "false", "limit": 35,
+                                  "order": "volume24hr", "ascending": "false"})
+              rows = fetch(BASE + "?" + params)
+              if not isinstance(rows, list) or not rows:
+                  raise ValueError("market feed empty or malformed; simulation state unchanged")
+              quotes = dict(parsed for row in rows if (parsed := market(row, now)))
+              for k in set(old["positions"]) - quotes.keys():
+                  try:
+                      row = fetch(BASE + "/" + quote(k, safe=""))
+                  except OSError:
+                      continue
+                  parsed = market(row, now)
+                  if parsed and parsed[0] == k:
+                      quotes[k] = parsed[1]
+              if not quotes:
+                  raise ValueError("no eligible quotes; simulation state unchanged")
+              data, deals = step(old, quotes, now)
+              STATE.parent.mkdir(exist_ok=True)
+              tmp = STATE.with_suffix(".tmp")
+              tmp.write_text(json.dumps(data, ensure_ascii=False, allow_nan=False), encoding="utf-8")
+              tmp.replace(STATE)
+              report = summary(data, deals, quotes, now)
+              print(report)
+              if os.getenv("GITHUB_STEP_SUMMARY"):
+                  with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as out:
+                      out.write(report)
+          
+          
+          def self_test():
+              t = datetime(2026, 1, 1, tzinfo=timezone.utc)
+              end = t + timedelta(days=5)
+              def q(p):
+                  return {"101": {"p": p, "end": end, "title": "测试中文"}}
+              original = fresh()
+              first, deals = step(original, q(.40), t)
+              assert not deals and original["runs"] == 0
+              second, deals = step(first, q(.44), t + timedelta(hours=1))
+              assert len(deals) == 1 and deals[0]["side"] == "买入"
+              assert second["cash"] == 97.7275
+              held, deals = step(second, {"202": q(.44)["101"]}, t + timedelta(hours=2))
+              assert not deals and "101" in held["positions"] and held["cash"] == second["cash"]
+              closed, deals = step(held, q(.49), t + timedelta(hours=3))
+              assert len(deals) == 1 and deals[0]["side"] == "卖出"
+              assert closed["closed"] == 1 and closed["wins"] == 1 and closed["cash"] == 100.1035
+              assert "测试中文" in summary(closed, deals, q(.49), t)
+              gap, deals = step(first, q(.55), t + timedelta(hours=4))
+              assert not deals and gap["cash"] == INITIAL
+              down, deals = step(second, q(.39), t + timedelta(hours=2))
+              assert down["closed"] == 1 and down["wins"] == 0 and down["realized"] < 0
+              assert market({"id":"1","active":True,"closed":False,"acceptingOrders":True,
+                             "endDate":end.isoformat(),"outcomes":'["No","Yes"]',
+                             "outcomePrices":'["0.6","0.4"]'}, t)[1]["p"] == .4
+              print("Paper simulation self-test passed.")
+          
+          
+          if __name__ == "__main__":
+              self_test() if sys.argv[1:] == ["--self-test"] else run()
+          PYTHON
+          python3 /tmp/paper-trader.py --self-test
+          python3 /tmp/paper-trader.py
+      - name: 保存模拟账本
+        uses: actions/upload-artifact@v7
+        with:
+          name: polymarket-paper-state-v1
+          path: paper/state.json
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 30
