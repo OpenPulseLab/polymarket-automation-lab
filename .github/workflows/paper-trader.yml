@@ -2,7 +2,7 @@ name: Polymarket 自动模拟交易
 on:
   workflow_dispatch:
   schedule:
-    - cron: '12 * * * *'
+    - cron: '12,27,42,57 * * * *'
   push:
     branches: [main]
     paths: ['.github/workflows/paper-trader.yml']
@@ -62,6 +62,8 @@ jobs:
           
           BASE = "https://gamma-api.polymarket.com/markets"
           STATE = Path("paper/state.json")
+          HISTORY = STATE.with_name("price-history.json")
+          LOOKBACK_MIN, LOOKBACK_MAX = 45, 75
           INITIAL = 100.0
           SHARES = 5
           SPREAD_HALF = .01
@@ -109,13 +111,42 @@ jobs:
                       "positions": {}, "last_at": None, "recent": []}
           
           
-          def step(old, quotes, now):
+          def price_history(old, now):
+              if HISTORY.is_file():
+                  history = json.loads(HISTORY.read_text(encoding="utf-8"))
+                  if not isinstance(history, dict) or max(map(utc, history), default=None) != utc(old["last_at"]):
+                      raise ValueError("price history does not match ledger; refusing to proceed")
+              else:
+                  # First upgraded run: keep the old ledger and reuse its last price snapshot.
+                  history = {old["last_at"]: old["prev"]} if old["last_at"] else {}
+              return {at: prices for at, prices in history.items()
+                      if timedelta(0) < now - utc(at) <= timedelta(minutes=LOOKBACK_MAX)}
+          
+          
+          def reference_prices(history, now):
+              reference = {}
+              rank = {}
+              for at, prices in history.items():
+                  age = (now - utc(at)).total_seconds() / 60
+                  if not LOOKBACK_MIN <= age <= LOOKBACK_MAX:
+                      continue
+                  candidate = (abs(age - 60), -age)
+                  for k, price in prices.items():
+                      if k not in rank or candidate < rank[k]:
+                          rank[k] = candidate
+                          reference[k] = price
+              return reference
+          
+          
+          def step(old, quotes, now, history=None):
+              if history is None:
+                  history = {old["last_at"]: old["prev"]} if old["last_at"] else {}
+              reference = reference_prices(history, now)
               data = copy.deepcopy(old)
               exited = set()
               deals = []
               if old["last_at"] and now <= utc(old["last_at"]):
                   raise ValueError("non-increasing run time")
-              compare = old["last_at"] and now - utc(old["last_at"]) <= timedelta(hours=3)
               for k, pos in list(data["positions"].items()):
                   if k not in quotes:
                       continue
@@ -134,9 +165,9 @@ jobs:
                   del data["positions"][k]
                   exited.add(k)
                   deals.append({"side": "卖出", "title": pos["title"], "p": round(bid, 4), "pnl": pnl})
-              if compare:
-                  candidates = [(q["p"] - old["prev"][k], k) for k, q in quotes.items()
-                                if k in old["prev"]]
+              if reference:
+                  candidates = [(q["p"] - reference[k], k) for k, q in quotes.items()
+                                if k in reference]
                   for change, k in sorted(candidates, reverse=True):
                       if len(data["positions"]) >= CAP:
                           break
@@ -159,7 +190,7 @@ jobs:
               return data, deals
           
           
-          def summary(data, deals, quotes, now):
+          def summary(data, deals, quotes, now, baseline_count=None):
               missing = set(data["positions"]) - set(quotes)
               lines = [
                   "# Polymarket 自动模拟交易",
@@ -170,6 +201,8 @@ jobs:
                   "- 价格来自公开行情快照，不是实际成交价。假设买卖各偏离行情 0.01，每边收取成交金额 1% 的示例费用。",
                   "- 不连钱包，不下单，也不代表策略能在真钱市场盈利。",
               ]
+              if baseline_count is not None:
+                  lines.append(f"- 有约 1 小时前可比报价的市场：{baseline_count}（接受 45–75 分钟）。缺少基准时不新开仓，仍检查已有持仓。")
               if missing:
                   lines.append(f"- {len(missing)} 个持仓暂无可用报价，暂未平仓或计入已实现盈亏。")
               if not deals:
@@ -215,12 +248,16 @@ jobs:
                       quotes[k] = parsed[1]
               if not quotes:
                   raise ValueError("no eligible quotes; simulation state unchanged")
-              data, deals = step(old, quotes, now)
+              history = price_history(old, now)
+              baseline_count = len(reference_prices(history, now).keys() & quotes.keys())
+              data, deals = step(old, quotes, now, history)
+              history[data["last_at"]] = data["prev"]
               STATE.parent.mkdir(exist_ok=True)
-              tmp = STATE.with_suffix(".tmp")
-              tmp.write_text(json.dumps(data, ensure_ascii=False, allow_nan=False), encoding="utf-8")
-              tmp.replace(STATE)
-              report = summary(data, deals, quotes, now)
+              for path, payload in ((STATE, data), (HISTORY, history)):
+                  tmp = path.with_suffix(".tmp")
+                  tmp.write_text(json.dumps(payload, ensure_ascii=False, allow_nan=False), encoding="utf-8")
+                  tmp.replace(path)
+              report = summary(data, deals, quotes, now, baseline_count)
               print(report)
               if os.getenv("GITHUB_STEP_SUMMARY"):
                   with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as out:
@@ -248,6 +285,21 @@ jobs:
               assert not deals and gap["cash"] == INITIAL
               down, deals = step(second, q(.39), t + timedelta(hours=2))
               assert down["closed"] == 1 and down["wins"] == 0 and down["realized"] < 0
+              quarter, deals = step(first, q(.45), t + timedelta(minutes=15))
+              assert not deals and quarter["cash"] == INITIAL
+              rolling = {t.isoformat(): {"101": .40},
+                         (t + timedelta(minutes=15)).isoformat(): {"101": .45}}
+              hour, deals = step(quarter, q(.44), t + timedelta(minutes=60), rolling)
+              assert len(deals) == 1 and hour["positions"]["101"]["reference"] == .44
+              refs = reference_prices({t.isoformat(): {"101": .40, "202": .60},
+                                       (t + timedelta(minutes=13)).isoformat(): {"101": .44}},
+                                       t + timedelta(minutes=71))
+              assert refs == {"101": .44, "202": .60}
+              overdue, deals = step(first, q(.50), t + timedelta(minutes=76))
+              assert not deals and overdue["cash"] == INITIAL
+              # Exits still run at each check even when no approximately-hour-old quote exists.
+              out, deals = step(second, q(.39), t + timedelta(minutes=75), {})
+              assert out["closed"] == 1 and deals[0]["side"] == "卖出"
               assert market({"id":"1","active":True,"closed":False,"acceptingOrders":True,
                              "endDate":end.isoformat(),"outcomes":'["No","Yes"]',
                              "outcomePrices":'["0.6","0.4"]'}, t)[1]["p"] == .4
@@ -263,7 +315,9 @@ jobs:
         uses: actions/upload-artifact@v7
         with:
           name: polymarket-paper-state-v1
-          path: paper/state.json
+          path: |
+            paper/state.json
+            paper/price-history.json
           if-no-files-found: error
           overwrite: true
           retention-days: 30
