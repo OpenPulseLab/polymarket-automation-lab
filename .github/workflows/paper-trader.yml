@@ -51,6 +51,7 @@ jobs:
           set -euo pipefail
           cat > /tmp/paper-trader.py <<'PYTHON'
           import copy
+          from concurrent.futures import ThreadPoolExecutor
           import json
           import os
           import sys
@@ -59,8 +60,9 @@ jobs:
           from pathlib import Path
           from urllib.parse import quote, urlencode
           from urllib.request import Request, urlopen
-          
+
           BASE = "https://gamma-api.polymarket.com/markets"
+          PUBLIC_HISTORY = "https://data-api.polymarket.com/v2/prices-history"
           STATE = Path("paper/state.json")
           HISTORY = STATE.with_name("price-history.json")
           LOOKBACK_MIN, LOOKBACK_MAX = 45, 75
@@ -71,19 +73,19 @@ jobs:
           CAP = 3
           POS_MOVE = .03
           EXIT_MOVE = .04
-          
-          
+
+
           def utc(raw):
               value = datetime.fromisoformat(raw.replace("Z", "+00:00"))
               if value.tzinfo is None:
                   raise ValueError("missing time zone")
               return value
-          
-          
+
+
           def array(value):
               return json.loads(value) if isinstance(value, str) else value
-          
-          
+
+
           def market(row, now):
               try:
                   if (row["active"] is not True or row["closed"] is not False
@@ -93,24 +95,29 @@ jobs:
                   outcomes = [value.strip().lower() for value in array(row["outcomes"])]
                   if sorted(outcomes) != ["no", "yes"] or end <= now:
                       return None
-                  price = float(array(row["outcomePrices"])[outcomes.index("yes")])
+                  yes_index = outcomes.index("yes")
+                  price = float(array(row["outcomePrices"])[yes_index])
                   if not .05 <= price <= .95:
                       return None
                   market_id = str(row["id"])
                   if not (market_id.isascii() and market_id.isdigit()):
                       return None
                   title = " ".join(str(row.get("question", market_id)).split())[:150]
-                  return market_id, {"p": price, "end": end, "title": title}
+                  tokens = array(row.get("clobTokenIds"))
+                  token = str(tokens[yes_index]) if isinstance(tokens, list) and len(tokens) == 2 else ""
+                  if not (token.isascii() and token.isdigit() and 1 <= len(token) <= 78):
+                      token = ""
+                  return market_id, {"p": price, "end": end, "title": title, "token": token}
               except (ValueError, TypeError, KeyError, IndexError, AttributeError):
                   return None
-          
-          
+
+
           def fresh():
               return {"version": 1, "cash": INITIAL, "realized": 0.0,
                       "closed": 0, "wins": 0, "runs": 0, "prev": {},
                       "positions": {}, "last_at": None, "recent": []}
-          
-          
+
+
           def price_history(old, now):
               if HISTORY.is_file():
                   history = json.loads(HISTORY.read_text(encoding="utf-8"))
@@ -121,8 +128,8 @@ jobs:
                   history = {old["last_at"]: old["prev"]} if old["last_at"] else {}
               return {at: prices for at, prices in history.items()
                       if timedelta(0) < now - utc(at) <= timedelta(minutes=LOOKBACK_MAX)}
-          
-          
+
+
           def reference_prices(history, now):
               reference = {}
               rank = {}
@@ -136,12 +143,52 @@ jobs:
                           rank[k] = candidate
                           reference[k] = price
               return reference
-          
-          
-          def step(old, quotes, now, history=None):
+
+
+          def history_baseline(points, now):
+              left = now.timestamp() - 75 * 60
+              right = now.timestamp() - 45 * 60
+              target = now.timestamp() - 60 * 60
+              candidates = []
+              for row in points if isinstance(points, list) else []:
+                  try:
+                      if row["resolution_seconds"] != 300:
+                          continue
+                      at, p = float(row["timestamp"]), float(row["price"])
+                      # Require the entire bucket to lie in the past comparison window.
+                      if left <= at and at + 300 <= right and .05 <= p <= .95:
+                          candidates.append((abs(at + 150 - target), at, p))
+                  except (ValueError, TypeError, KeyError, OverflowError):
+                      continue
+              return min(candidates)[2] if candidates else None
+
+
+          def supplement(quotes, existing, old, now):
+              def one(entry):
+                  k, token = entry
+                  url = PUBLIC_HISTORY + "?" + urlencode({
+                      "tokenId": token, "start": int(now.timestamp() - 4500),
+                      "end": int(now.timestamp() - 2700), "bucketSeconds": 300,
+                  })
+                  try:
+                      payload = fetch(url, timeout=5)
+                      return k, history_baseline(payload.get("data"), now), False
+                  except (OSError, ValueError, AttributeError):
+                      return k, None, True
+
+              pending = [(k, q["token"]) for k, q in quotes.items()
+                         if k not in existing and q.get("token") and k not in old["positions"]
+                         and q["end"] - now >= timedelta(hours=48)]
+              with ThreadPoolExecutor(max_workers=6) as pool:
+                  checks = list(pool.map(one, pending))
+              return {k: p for k, p, _ in checks if p is not None}, sum(err for _, _, err in checks)
+
+
+          def step(old, quotes, now, history=None, fallback=None):
               if history is None:
                   history = {old["last_at"]: old["prev"]} if old["last_at"] else {}
               reference = reference_prices(history, now)
+              reference = {**(fallback or {}), **reference}
               data = copy.deepcopy(old)
               exited = set()
               deals = []
@@ -188,8 +235,8 @@ jobs:
               data["last_at"] = now.isoformat()
               data["recent"] = (old["recent"] + [dict(d, at=now.isoformat()) for d in deals])[-100:]
               return data, deals
-          
-          
+
+
           def summary(data, deals, quotes, now, baseline_count=None):
               missing = set(data["positions"]) - set(quotes)
               lines = [
@@ -212,14 +259,14 @@ jobs:
                   pnl = f"；模拟盈亏 ${d['pnl']:+.2f}" if "pnl" in d else ""
                   lines.append(f"- {d['side']} {SHARES} 份 YES @ {d['p']:.4f}：{safe}{pnl}")
               return "\n".join(lines) + "\n"
-          
-          
-          def fetch(url):
-              req = Request(url, headers={"Accept": "application/json", "User-Agent": "public-paper-monitor/1.0"})
-              with urlopen(req, timeout=20) as response:
+
+
+          def fetch(url, timeout=20):
+              req = Request(url, headers={"Accept": "application/json", "User-Agent": "Mozilla/5.0"})
+              with urlopen(req, timeout=timeout) as response:
                   return json.load(response)
-          
-          
+
+
           def load_state():
               if not STATE.exists():
                   return fresh()
@@ -227,8 +274,8 @@ jobs:
               if not isinstance(data, dict) or data.get("version") != 1 or set(data) != set(fresh()):
                   raise ValueError("invalid simulation state; not resetting")
               return data
-          
-          
+
+
           def run():
               old = load_state()
               now = datetime.now(timezone.utc)
@@ -249,21 +296,25 @@ jobs:
               if not quotes:
                   raise ValueError("no eligible quotes; simulation state unchanged")
               history = price_history(old, now)
-              baseline_count = len(reference_prices(history, now).keys() & quotes.keys())
-              data, deals = step(old, quotes, now, history)
+              existing = reference_prices(history, now)
+              fallback, errors = supplement(quotes, existing, old, now) if old["runs"] else ({}, 0)
+              own_count = len(existing.keys() & quotes.keys())
+              data, deals = step(old, quotes, now, history, fallback)
               history[data["last_at"]] = data["prev"]
               STATE.parent.mkdir(exist_ok=True)
               for path, payload in ((STATE, data), (HISTORY, history)):
                   tmp = path.with_suffix(".tmp")
                   tmp.write_text(json.dumps(payload, ensure_ascii=False, allow_nan=False), encoding="utf-8")
                   tmp.replace(path)
-              report = summary(data, deals, quotes, now, baseline_count)
+              report = summary(data, deals, quotes, now, own_count + len(fallback))
+              report += (f"- 基准来源：旧快照 {own_count} 个；平台 5 分钟历史价格 {len(fallback)} 个"
+                         f"（近似基准，不是实际买卖报价）；历史请求失败 {errors} 个。\n")
               print(report)
               if os.getenv("GITHUB_STEP_SUMMARY"):
                   with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as out:
                       out.write(report)
-          
-          
+
+
           def self_test():
               t = datetime(2026, 1, 1, tzinfo=timezone.utc)
               end = t + timedelta(days=5)
@@ -303,9 +354,21 @@ jobs:
               assert market({"id":"1","active":True,"closed":False,"acceptingOrders":True,
                              "endDate":end.isoformat(),"outcomes":'["No","Yes"]',
                              "outcomePrices":'["0.6","0.4"]'}, t)[1]["p"] == .4
+              now = t + timedelta(hours=1)
+              assert history_baseline([
+                  {"timestamp": t.timestamp(), "price": .40, "resolution_seconds": 300},
+                  {"timestamp": now.timestamp(), "price": .01, "resolution_seconds": 300},
+                  {"timestamp": t.timestamp()+850, "price": .30, "resolution_seconds": 300},
+              ], now) == .40
+              assert history_baseline([{"timestamp": t.timestamp(), "price": float("nan"),
+                                         "resolution_seconds": 300}], now) is None
+              backed, deals = step(first, q(.44), now + timedelta(hours=1), {}, {"101": .40})
+              assert backed["runs"] == 2 and deals[0]["side"] == "买入"
+              _, deals = step(first, q(.44), now, {t.isoformat(): {"101": .43}}, {"101": .40})
+              assert not deals
               print("Paper simulation self-test passed.")
-          
-          
+
+
           if __name__ == "__main__":
               self_test() if sys.argv[1:] == ["--self-test"] else run()
           PYTHON
