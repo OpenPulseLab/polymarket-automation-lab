@@ -237,27 +237,44 @@ jobs:
               return data, deals
 
 
-          def summary(data, deals, quotes, now, baseline_count=None):
-              missing = set(data["positions"]) - set(quotes)
+          def summary(data, deals, quotes, now, baseline_count=None, prior_at=None):
+              local = now.astimezone(timezone(timedelta(hours=8)))
+              positions = data["positions"]
+              missing = positions.keys() - quotes.keys()
+              marked = positions.keys() & quotes.keys()
+              mark = sum(round(SHARES * (quotes[k]["p"] - SPREAD_HALF) * (1 - FEE), 6)
+                         for k in sorted(marked))
+              buys = sum(d["side"] == "买入" for d in deals)
+              sells = sum(d["side"] == "卖出" for d in deals)
+              round_pnl = sum(d.get("pnl", 0) for d in deals if d["side"] == "卖出")
               lines = [
-                  "# Polymarket 自动模拟交易",
+                  "# Polymarket 模拟盘｜本轮速览",
                   "",
-                  f"- UTC 采样：{now:%Y-%m-%d %H:%M}；合格市场：{len(quotes)}；累计运行：{data['runs']}",
-                  f"- 虚拟现金：${data['cash']:.2f}；已实现模拟盈亏：${data['realized']:+.2f}",
-                  f"- 持仓：{len(data['positions'])}；已平仓：{data['closed']}；盈利平仓：{data['wins']}",
-                  "- 价格来自公开行情快照，不是实际成交价。假设买卖各偏离行情 0.01，每边收取成交金额 1% 的示例费用。",
-                  "- 不连钱包，不下单，也不代表策略能在真钱市场盈利。",
+                  f"- 采样：{local:%m-%d %H:%M:%S}（UTC+8）；累计第 {data['runs']} 轮。",
+                  f"- 虚拟现金 **${data['cash']:.2f}**；累计已实现盈亏 **${data['realized']:+.2f}**。",
               ]
+              if not missing:
+                  equity = data["cash"] + mark
+                  pnl = equity - INITIAL
+                  lines.append(f"- 模拟总资产 **${equity:.2f}**；较初始 ${INITIAL:.2f} 的总盈亏 **${pnl:+.2f}**（{pnl / INITIAL:+.2%}）。")
+              else:
+                  lines.append("- **总资产和总盈亏暂不可算**：有持仓缺少本轮可用报价，未按零计。")
+              lines.append(f"- 持仓 {len(positions)} 个：有报价 {len(marked)} 个，估算净卖出价值 ${mark:.2f}；缺报价 {len(missing)} 个。")
+              lines.append(f"- 本轮模拟买入 {buys} 笔、卖出 {sells} 笔；本轮已实现 ${round_pnl:+.2f}。累计平仓 {data['closed']} 笔，盈利 {data['wins']} 笔。")
+              if prior_at:
+                  minutes = (now - utc(prior_at)).total_seconds() / 60
+                  lines.append(f"- 距账本上一次采样 {minutes:.1f} 分钟。")
               if baseline_count is not None:
-                  lines.append(f"- 有约 1 小时前可比报价的市场：{baseline_count}（接受 45–75 分钟）。缺少基准时不新开仓，仍检查已有持仓。")
-              if missing:
-                  lines.append(f"- {len(missing)} 个持仓暂无可用报价，暂未平仓或计入已实现盈亏。")
+                  lines.append(f"- 合格市场 {len(quotes)} 个，其中有约 1 小时对照价格 {baseline_count} 个（45–75 分钟）。")
               if not deals:
-                  lines.append("- 本轮未模拟成交。" + ("第一轮只建立价格基准。" if data["runs"] == 1 else ""))
+                  reason = ("第一轮只建立价格基准。" if data["runs"] == 1 else
+                            "本轮没有可用的对照价格，不新开仓。" if baseline_count == 0 else "")
+                  lines.append("- 本轮未模拟成交。" + reason)
               for d in deals:
-                  safe = escape(d["title"]).replace("[", "&#91;").replace("]", "&#93;").replace("!", "&#33;").replace("`", "&#96;").replace("@", "&#64;")
+                  safe = escape(d["title"]).replace("[", "&#91;").replace("]", "&#93;").replace("!", "&#33;").replace(chr(96), "&#96;").replace("@", "&#64;")
                   pnl = f"；模拟盈亏 ${d['pnl']:+.2f}" if "pnl" in d else ""
                   lines.append(f"- {d['side']} {SHARES} 份 YES @ {d['p']:.4f}：{safe}{pnl}")
+              lines.append("- 估值按本轮行情减 0.01 后扣 1% 模拟卖出费用。不是实际成交价，不连钱包、不下单。")
               return "\n".join(lines) + "\n"
 
 
@@ -306,7 +323,7 @@ jobs:
                   tmp = path.with_suffix(".tmp")
                   tmp.write_text(json.dumps(payload, ensure_ascii=False, allow_nan=False), encoding="utf-8")
                   tmp.replace(path)
-              report = summary(data, deals, quotes, now, own_count + len(fallback))
+              report = summary(data, deals, quotes, now, own_count + len(fallback), old['last_at'])
               report += (f"- 基准来源：旧快照 {own_count} 个；平台 5 分钟历史价格 {len(fallback)} 个"
                          f"（近似基准，不是实际买卖报价）；历史请求失败 {errors} 个。\n")
               print(report)
