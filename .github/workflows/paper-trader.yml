@@ -184,7 +184,23 @@ jobs:
               return {k: p for k, p, _ in checks if p is not None}, sum(err for _, _, err in checks)
 
 
-          def step(old, quotes, now, history=None, fallback=None):
+          def resolved_yes_payout(row, market_id):
+              # A closed book, a proposed result or a quote near $1 is not a payout.
+              try:
+                  if (str(row["id"]) != market_id or row["closed"] is not True
+                          or row.get("acceptingOrders") is not False
+                          or row.get("umaResolutionStatus") != "resolved"):
+                      return None
+                  labels = [x.strip().lower() for x in array(row["outcomes"])]
+                  prices = [float(x) for x in array(row["outcomePrices"])]
+                  if sorted(labels) != ["no", "yes"] or sorted(prices) != [0.0, 1.0]:
+                      return None
+                  return prices[labels.index("yes")]
+              except (ValueError, TypeError, KeyError, AttributeError, OverflowError):
+                  return None
+
+
+          def step(old, quotes, now, history=None, fallback=None, settlements=None):
               if history is None:
                   history = {old["last_at"]: old["prev"]} if old["last_at"] else {}
               reference = reference_prices(history, now)
@@ -195,6 +211,18 @@ jobs:
               if old["last_at"] and now <= utc(old["last_at"]):
                   raise ValueError("non-increasing run time")
               for k, pos in list(data["positions"].items()):
+                  payout = (settlements or {}).get(k)
+                  if payout in (0.0, 1.0):
+                      proceeds = round(SHARES * payout, 6)
+                      pnl = round(proceeds - pos["cost"], 6)
+                      data["cash"] = round(data["cash"] + proceeds, 6)
+                      data["realized"] = round(data["realized"] + pnl, 6)
+                      data["closed"] += 1
+                      data["wins"] += int(pnl > 0)
+                      del data["positions"][k]
+                      exited.add(k)
+                      deals.append({"side": "结算", "title": pos["title"], "p": payout, "pnl": pnl})
+                      continue
                   if k not in quotes:
                       continue
                   q = quotes[k]
@@ -246,7 +274,8 @@ jobs:
                          for k in sorted(marked))
               buys = sum(d["side"] == "买入" for d in deals)
               sells = sum(d["side"] == "卖出" for d in deals)
-              round_pnl = sum(d.get("pnl", 0) for d in deals if d["side"] == "卖出")
+              settled = sum(d["side"] == "结算" for d in deals)
+              round_pnl = sum(d.get("pnl", 0) for d in deals if d["side"] in {"卖出", "结算"})
               lines = [
                   "# Polymarket 模拟盘｜本轮速览",
                   "",
@@ -259,8 +288,11 @@ jobs:
                   lines.append(f"- 模拟总资产 **${equity:.2f}**；较初始 ${INITIAL:.2f} 的总盈亏 **${pnl:+.2f}**（{pnl / INITIAL:+.2%}）。")
               else:
                   lines.append("- **总资产和总盈亏暂不可算**：有持仓缺少本轮可用报价，未按零计。")
+                  for k in sorted(missing):
+                      safe = escape(positions[k]["title"]).replace("[", "&#91;").replace("]", "&#93;").replace("!", "&#33;").replace(chr(96), "&#96;").replace("@", "&#64;")
+                      lines.append(f"  - 缺报价：{safe}（市场编号 {k}）")
               lines.append(f"- 持仓 {len(positions)} 个：有报价 {len(marked)} 个，估算净卖出价值 ${mark:.2f}；缺报价 {len(missing)} 个。")
-              lines.append(f"- 本轮模拟买入 {buys} 笔、卖出 {sells} 笔；本轮已实现 ${round_pnl:+.2f}。累计平仓 {data['closed']} 笔，盈利 {data['wins']} 笔。")
+              lines.append(f"- 本轮模拟买入 {buys} 笔、卖出 {sells} 笔、结算 {settled} 笔；本轮已实现 ${round_pnl:+.2f}。累计平仓 {data['closed']} 笔，盈利 {data['wins']} 笔。")
               if prior_at:
                   minutes = (now - utc(prior_at)).total_seconds() / 60
                   lines.append(f"- 距账本上一次采样 {minutes:.1f} 分钟。")
@@ -302,21 +334,26 @@ jobs:
               if not isinstance(rows, list) or not rows:
                   raise ValueError("market feed empty or malformed; simulation state unchanged")
               quotes = dict(parsed for row in rows if (parsed := market(row, now)))
+              settlements = {}
               for k in set(old["positions"]) - quotes.keys():
                   try:
                       row = fetch(BASE + "/" + quote(k, safe=""))
-                  except OSError:
+                  except (OSError, ValueError):
+                      continue
+                  payout = resolved_yes_payout(row, k)
+                  if payout is not None:
+                      settlements[k] = payout
                       continue
                   parsed = market(row, now)
                   if parsed and parsed[0] == k:
                       quotes[k] = parsed[1]
-              if not quotes:
-                  raise ValueError("no eligible quotes; simulation state unchanged")
+              if not quotes and not settlements:
+                  raise ValueError("no eligible quotes or confirmed settlements; simulation state unchanged")
               history = price_history(old, now)
               existing = reference_prices(history, now)
               fallback, errors = supplement(quotes, existing, old, now) if old["runs"] else ({}, 0)
               own_count = len(existing.keys() & quotes.keys())
-              data, deals = step(old, quotes, now, history, fallback)
+              data, deals = step(old, quotes, now, history, fallback, settlements)
               history[data["last_at"]] = data["prev"]
               STATE.parent.mkdir(exist_ok=True)
               for path, payload in ((STATE, data), (HISTORY, history)):
