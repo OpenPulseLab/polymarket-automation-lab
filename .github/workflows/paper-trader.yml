@@ -19,7 +19,7 @@ jobs:
   paper:
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
-    timeout-minutes: 6
+    timeout-minutes: 8
     steps:
       - name: 恢复上一次模拟账本
         env:
@@ -427,7 +427,40 @@ jobs:
               self_test() if sys.argv[1:] == ["--self-test"] else run()
           PYTHON
           python3 /tmp/paper-trader.py --self-test
-          python3 /tmp/paper-trader.py
+          # Each successful round advances the same ledger, not a new account.
+          batch="$(mktemp -d)"
+          ok=0
+          started=$SECONDS
+          stop_reason=""
+          for i in 1 2 3 4 5; do
+            target=$((started + (i - 1) * 60))
+            if (( SECONDS < target )); then sleep "$((target - SECONDS))"; fi
+            work="$batch/round-$i"
+            mkdir -p "$work"
+            cp -a paper "$work/paper"
+            if (cd "$work" && GITHUB_STEP_SUMMARY="$work/report" timeout 45s python3 /tmp/paper-trader.py); then
+              test -s "$work/paper/state.json"
+              test -s "$work/paper/price-history.json"
+              test -s "$work/report"
+              cp "$work/paper/state.json" "$work/paper/price-history.json" paper/
+              ok=$i
+            else
+              stop_reason="第 ${i} 轮数据请求或处理失败，已停止本批；未保存失败轮。"
+              break
+            fi
+          done
+          {
+            printf '## 本批采样：%s / 5 轮成功\n\n' "$ok"
+            echo '本批目标每分钟一次；GitHub 下一次定时启动仍可能延迟。'
+            if [[ -n "$stop_reason" ]]; then printf '\n%s\n' "$stop_reason"; fi
+            for (( j=ok; j>=1; j-- )); do
+              printf '\n### 批内第 %s 轮\n\n' "$j"
+              cat "$batch/round-$j/report"
+            done
+          } >> "$GITHUB_STEP_SUMMARY"
+          rm -rf "$batch"
+          # With no successful rounds, fail the job and retain its previous artifact.
+          (( ok > 0 ))
       - name: 保存模拟账本
         uses: actions/upload-artifact@v7
         with:
