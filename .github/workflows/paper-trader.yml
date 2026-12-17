@@ -46,6 +46,7 @@ jobs:
             fi
           fi
       - name: 运行模拟器
+        id: batch
         shell: bash
         run: |
           set -euo pipefail
@@ -65,6 +66,38 @@ jobs:
           PUBLIC_HISTORY = "https://data-api.polymarket.com/v2/prices-history"
           STATE = Path("paper/state.json")
           HISTORY = STATE.with_name("price-history.json")
+          COVERAGE = STATE.with_name("quote-coverage.json")
+
+
+          def utcnow():
+              return datetime.now(timezone.utc)
+
+
+          def record_coverage(now, count):
+              raw = json.loads(COVERAGE.read_text()) if COVERAGE.exists() else {"since": now.isoformat(), "samples": {}}
+              raw["samples"] = {k: v for k, v in raw["samples"].items()
+                                if now.replace(second=0, microsecond=0) - timedelta(hours=24) <= utc(k) <= now}
+              raw["samples"][now.isoformat()] = count
+              return raw
+
+
+          def coverage_summary():
+              now = utcnow()
+              start = now - timedelta(hours=24)
+              raw = json.loads(COVERAGE.read_text()) if COVERAGE.exists() else {"since": None, "samples": {}}
+              valid = sorted(utc(k) for k, v in raw["samples"].items() if v > 0 and start < utc(k) <= now)
+              # Count only fully elapsed UTC minute bins; staleness includes the live edge.
+              grid_end = now.replace(second=0, microsecond=0)
+              grid_start = grid_end - timedelta(hours=24)
+              grid_obs = [utc(k) for k, v in raw["samples"].items()
+                          if v > 0 and grid_start <= utc(k) < grid_end]
+              slots = {t.replace(second=0, microsecond=0) for t in grid_obs}
+              boundaries = [start, *valid, now]
+              gap = max((b-a).total_seconds() for a,b in zip(boundaries,boundaries[1:]))
+              print(f"- 最近1440个已走完的UTC分钟内有可用行情：{len(slots)}/1440（{len(slots)/14.4:.2f}%）。")
+              print(f"- 两次有效报价间最长空窗（含窗口边界）：{gap/60:.1f} 分钟。")
+              if not raw["since"] or utc(raw["since"]) > grid_start:
+                  print("- 监测启用前的时间未核实，计入未覆盖；这不是15秒覆盖率。")
           LOOKBACK_MIN, LOOKBACK_MAX = 45, 75
           INITIAL = 100.0
           SHARES = 5
@@ -356,7 +389,7 @@ jobs:
               data, deals = step(old, quotes, now, history, fallback, settlements)
               history[data["last_at"]] = data["prev"]
               STATE.parent.mkdir(exist_ok=True)
-              for path, payload in ((STATE, data), (HISTORY, history)):
+              for path, payload in ((STATE, data), (HISTORY, history), (COVERAGE, record_coverage(now, len(quotes)))):
                   tmp = path.with_suffix(".tmp")
                   tmp.write_text(json.dumps(payload, ensure_ascii=False, allow_nan=False), encoding="utf-8")
                   tmp.replace(path)
@@ -424,42 +457,65 @@ jobs:
 
 
           if __name__ == "__main__":
-              self_test() if sys.argv[1:] == ["--self-test"] else run()
+              if sys.argv[1:] == ["--coverage-summary"]:
+                  coverage_summary()
+              elif sys.argv[1:] == ["--self-test"]:
+                  self_test()
+              else:
+                  run()
           PYTHON
           python3 /tmp/paper-trader.py --self-test
-          # Each successful round advances the same ledger, not a new account.
+          # Each round stages a copy of the last complete ledger; only valid rounds advance it.
           batch="$(mktemp -d)"
+          trap 'rm -rf "$batch"' EXIT
+          source=paper
           ok=0
+          attempted=0
+          failed=0
           started=$SECONDS
-          stop_reason=""
           for i in 1 2 3 4 5; do
             target=$((started + (i - 1) * 60))
             if (( SECONDS < target )); then sleep "$((target - SECONDS))"; fi
+            attempted=$i
             work="$batch/round-$i"
             mkdir -p "$work"
-            cp -a paper "$work/paper"
+            cp -a "$source" "$work/paper"
             if (cd "$work" && GITHUB_STEP_SUMMARY="$work/report" timeout 45s python3 /tmp/paper-trader.py); then
-              test -s "$work/paper/state.json"
-              test -s "$work/paper/price-history.json"
-              test -s "$work/report"
-              cp "$work/paper/state.json" "$work/paper/price-history.json" paper/
-              ok=$i
+              if [[ -s "$work/paper/state.json" && -s "$work/paper/price-history.json" && -s "$work/paper/quote-coverage.json" && -s "$work/report" ]]; then
+                source="$work/paper"
+                ok=$i
+                continue
+              fi
+              stop_reason="缺少本轮输出"
             else
-              stop_reason="第 ${i} 轮数据请求或处理失败，已停止本批；未保存失败轮。"
-              break
+              rc=$?
+              if (( rc == 124 )); then stop_reason="本轮执行超时"; else stop_reason="本轮执行失败（退出码 $rc）"; fi
             fi
+            failed=1
+            break
           done
+          if (( ok == 5 )); then result=all; classification="全部成功"
+          elif (( ok > 0 )); then result=partial; classification="部分成功"; echo "::warning::部分成功：仅保存最后成功轮的账本。"
+          else result=none; classification="无成功"; fi
+          printf 'result=%s\n' "$result" >> "$GITHUB_OUTPUT"
+          if (( ok > 0 )); then
+            cp "$source/state.json" "$source/price-history.json" "$source/quote-coverage.json" paper/
+          fi
           {
-            printf '## 本批采样：%s / 5 轮成功\n\n' "$ok"
-            echo '本批目标每分钟一次；GitHub 下一次定时启动仍可能延迟。'
-            if [[ -n "$stop_reason" ]]; then printf '\n%s\n' "$stop_reason"; fi
+            printf '## 本批采样：%s\n\n' "$classification"
+            printf -- '- 计划 5；尝试 %s；成功 %s；失败 %s；未运行 %s。\n' "$attempted" "$ok" "$failed" "$((5-attempted))"
+            printf -- '- 批内计划完成率 %s%%（成功 / 5），不等于行情时间覆盖。\n' "$((ok*20))"
+            if (( failed )); then printf -- '- 第 %s 轮：%s。\n' "$attempted" "$stop_reason"; fi
+            if ! python3 /tmp/paper-trader.py --coverage-summary; then
+              echo '- 最近24小时覆盖汇总失败；未把缺失数据算成有效报价。'
+              echo '::warning::24小时覆盖汇总失败。' >&2
+            fi
             for (( j=ok; j>=1; j-- )); do
               printf '\n### 批内第 %s 轮\n\n' "$j"
               cat "$batch/round-$j/report"
             done
           } >> "$GITHUB_STEP_SUMMARY"
-          rm -rf "$batch"
-          # With no successful rounds, fail the job and retain its previous artifact.
+          # The upload follows only when at least one valid staged result exists.
           (( ok > 0 ))
       - name: 保存模拟账本
         uses: actions/upload-artifact@v7
@@ -468,6 +524,78 @@ jobs:
           path: |
             paper/state.json
             paper/price-history.json
+            paper/quote-coverage.json
           if-no-files-found: error
           overwrite: true
           retention-days: 30
+      # OPTIONAL_SANITIZED_AUDIT_HOOK (add audit step here, after state upload)
+      - name: 生成脱敏模拟账本审计
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p paper-audit
+          cat > /tmp/paper-audit.py <<'PAPER_AUDIT'
+          import argparse,json,re,hashlib
+          from datetime import datetime,timezone
+          from decimal import Decimal as D
+          from pathlib import Path
+          M=D('.000001')
+          def dec(x):
+              y=D(str(x))
+              if not y.is_finite(): raise ValueError("non-finite ledger number")
+              return y
+          def stamp(x):
+              d=datetime.fromisoformat(x)
+              if d.utcoffset() is None: raise ValueError("invalid timestamp")
+              return d.astimezone(timezone.utc).isoformat()
+          def key(text):
+              return hashlib.sha256(str(text).encode()).hexdigest()[:12] if text else None
+          def audit(s,initial=D('100'),shares=D('5'),offset=D('.01'),fee=D('.01')):
+              if s['version']!=1: raise ValueError("unexpected ledger version")
+              at=stamp(s['last_at']); cash,real=map(dec,(s['cash'],s['realized']))
+              closed,wins=s['closed'],s['wins']
+              if type(closed) is not int or type(wins) is not int or not 0<=wins<=closed: raise ValueError('invalid counts')
+              hs=[]; marks=D(0); marked_cost=D(0); history=[]
+              for mid,h in sorted(s['positions'].items()):
+                  if not re.fullmatch(r"[0-9]{1,20}",mid): raise ValueError("invalid public market id")
+                  cost=dec(h['cost']); raw=s['prev'].get(mid); v=None
+                  if raw is not None:
+                      p=dec(raw)
+                      if not offset<=p<=1: raise ValueError("invalid quote")
+                      v=(shares*(p-offset)*(1-fee)).quantize(M)
+                      marks+=v; marked_cost+=cost
+                  hs.append(dict(market_id=mid,market_label=key(h.get('title')),cost=cost,reference=dec(raw) if raw is not None else None,net_mark=v,unrealized=v-cost if v is not None else None))
+              for t in s['recent']:
+                  if t['side'] not in {'买入','卖出','结算'}: raise ValueError("invalid trade side")
+                  history.append(dict(at=stamp(t['at']),side=t['side'],market_label=key(t.get('title')),price=dec(t['p']),realized=dec(t['pnl']) if 'pnl' in t else None))
+              missing=sum(h['net_mark'] is None for h in hs); equity=None if missing else cash+marks
+              return dict(as_of=at,basis='账本末轮参考价扣模拟卖出价差和手续费，不是实时盘口或实际成交价。',cash=cash,realized=real,closed=closed,wins=wins,marked_net_value=marks,marked_unrealized=marks-marked_cost,unrealized=None if missing else marks-marked_cost,unmarked=missing,equity=equity,net_pnl=None if equity is None else equity-initial,holdings=hs,recent_trades=history,closed_outside_recent=max(0,closed-sum(t['side']!='买入' for t in history)))
+          def md(a):
+              def money(v): return '不可核实' if v is None else f'${v:.6f}'
+              rows=[f"# 主模拟盘账本审计 | {a['as_of']}（UTC）",a['basis'],f"总资产 {money(a['equity'])}；现金 {money(a['cash'])}；总盈亏 {money(a['net_pnl'])}；已实现 {money(a['realized'])}；浮盈亏 {money(a['unrealized'])}。",f"平仓 {a['closed']} 笔（盈利 {a['wins']}）；缺报价 {a['unmarked']} 笔；已估值持仓净额 {money(a['marked_net_value'])}。","## 持仓"]
+              rows += [f"- 市场 {h['market_id']}（{h['market_label']}）：成本 {money(h['cost'])}，净估值 {money(h['net_mark'])}，浮盈亏 {money(h['unrealized'])}" for h in a['holdings']]
+              rows += [f"## 账本近期交易（另有 {a['closed_outside_recent']} 笔已平仓未包含在该窗口）","市场标签为去标识的匹配码，不是账户或订单标识。"]
+              rows += [f"- {r['at']} {r['side']} {r['market_label']}；价格 {money(r['price'])}；已实现 {money(r['realized']) if r['realized'] is not None else '不适用'}" for r in a['recent_trades']]
+              return '\n\n'.join(rows)+'\n'
+          if __name__=='__main__':
+              p=argparse.ArgumentParser();p.add_argument('state',type=Path);p.add_argument('--format',choices=('json','md'),default='json');args=p.parse_args()
+              a=audit(json.loads(args.state.read_text()))
+              print(md(a) if args.format=='md' else json.dumps(a,ensure_ascii=False,allow_nan=False,default=lambda x:float(x),indent=2))
+          PAPER_AUDIT
+          python3 /tmp/paper-audit.py paper/state.json > paper-audit/audit.json
+          python3 /tmp/paper-audit.py paper/state.json --format md > paper-audit/audit.md
+          python3 /tmp/paper-trader.py --coverage-summary > paper-audit/coverage.md
+      - name: 保存脱敏模拟账本审计
+        uses: actions/upload-artifact@v7
+        with:
+          name: polymarket-paper-audit-v1
+          path: paper-audit/
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 30
+      - name: 标记部分成功
+        if: steps.batch.outputs.result == 'partial'
+        shell: bash
+        run: |
+          echo '::error::本批仅部分成功；最后成功轮的模拟账本已保存。'
+          exit 1
